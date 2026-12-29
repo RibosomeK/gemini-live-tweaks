@@ -66,12 +66,12 @@ public class SettingsActivity extends Activity {
         root.addView(subtitle);
 
         defaultLiveSwitch = addSwitch(root, "默认进入 Live",
-                "普通 “Hey Google” 热词唤醒后直接进入 Gemini Live。");
+                "普通 “Hey Google” 热词唤醒（包括在 Gemini 界面内）后直接进入 Gemini Live。");
         autoAuthSwitch = addSwitch(root, "锁屏进入 Live",
                 "允许锁屏/熄屏时直接进入 Live；关闭后锁屏唤醒不会绕过解锁，"
                         + "即使“默认进入 Live”已开启。");
         autoExitSwitch = addSwitch(root, "结束 Live 后自动退出",
-                "说 “end session” 或点 X 结束 Live 后关闭 Gemini，回到桌面或锁屏。");
+                "说 “再见” / “停止对话” / “goodbye” / “end session” 或点 X 结束 Live 后关闭整个 Gemini 应用，回到桌面或锁屏。");
         hideIconSwitch = addSwitch(root, "隐藏桌面图标",
                 "默认隐藏。关闭后图标会重新出现在桌面；隐藏后仍可从 LSPosed"
                         + " 管理器的本模块页面右下角悬浮按钮打开本设置。");
