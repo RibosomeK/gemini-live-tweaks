@@ -12,6 +12,7 @@ public final class Config {
     public static final String KEY_AUTO_AUTH = "auto_auth";
     public static final String KEY_AUTO_EXIT = "auto_exit";
     public static final String KEY_HIDE_ICON = "hide_icon";
+    public static final String KEY_CHINESE_MODE = "chinese_mode";
 
     public static final boolean DEFAULT_ENABLED = true;
 

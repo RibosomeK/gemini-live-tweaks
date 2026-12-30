@@ -14,14 +14,23 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Parcelable;
 import android.os.SystemClock;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.WeakHashMap;
+import java.util.regex.Pattern;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -35,20 +44,18 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  *
  * - Locked Live: fake the keyguard-dismiss callback for GSA's lockscreen
  *   AuthenticationActivity and briefly treat the keyguard as dismissed.
- * - Default Live: launch the Live MainActivity directly when a hotword wake
- *   fires (both outside Gemini via FloatyActivity and while already inside
- *   Gemini's MainActivity).
- * - Auto exit: close the entire Gemini task when LiveService stops (via
- *   stopForeground, stopSelf, or onDestroy — covering voice keywords like
- *   "再见" / "停止对话" / "goodbye" / "end session" as well as the X button,
- *   including across GSA processes).
- *
- * All lock-screen handling is gated by the "锁屏进入 Live" switch. With it
- * off, a locked hotword wake stays on the native, unlock-requiring path even
- * when "默认进入 Live" is on.
- *
- * Settings are stored in the module app and exposed by SettingsProvider.
- * Features default to enabled when the setting is missing.
+ * - Default Live:
+ *   * Outside Gemini: launch Live MainActivity when a hotword wake creates
+ *     FloatyActivity.
+ *   * Inside Gemini: rewrite the incoming hotword STT Intent in-place to
+ *     RobinRouterArgs$FullScreen$ConversationMode bound to the currently
+ *     visible chat's ChatControllerId (from LiveUiViewModel), switching the
+ *     active conversation directly into Live without opening a new chat,
+ *     stealing the mic for STT, or breaking subsequent hotword wakes.
+ * - Voice exit app: close the entire Gemini task only when explicit
+ *   multilingual "exit Gemini" voice commands ("退出 Gemini", "exit Gemini", etc.) are
+ *   spoken during Live; tapping X or saying "end session" / "结束对话" only
+ *   ends Live and stays in the Gemini chat UI.
  */
 public final class LiveFix implements IXposedHookLoadPackage {
     private static final String TAG = "[GeminiLiveTweaks] ";
@@ -67,6 +74,11 @@ public final class LiveFix implements IXposedHookLoadPackage {
     private static final String ROUTER_ARGS_CONVERSATION_MODE =
             "com.google.android.apps.search.assistant.surfaces.voice.robin.routing"
                     + ".RobinRouterArgs$FullScreen$ConversationMode";
+    private static final String LIVE_UI_VIEW_MODEL =
+            "com.google.android.apps.search.assistant.surfaces.voice.robin.ui"
+                    + ".conversationmode.LiveUiViewModel";
+    private static final String CHAT_CONTROLLER_ID =
+            "com.google.android.apps.search.assistant.surfaces.voice.robin.data.ChatControllerId";
 
     private static final String ACTION_HOTWORD_WAKE = "moe.debug.geminilive.ACTION_HOTWORD_WAKE";
     private static final String ACTION_LIVE_STARTED = "moe.debug.geminilive.ACTION_LIVE_STARTED";
@@ -82,17 +94,58 @@ public final class LiveFix implements IXposedHookLoadPackage {
     private static final long AUTO_LIVE_DEBOUNCE_MS = 1500L;
     private static final long HOTWORD_BROADCAST_DEBOUNCE_MS = 800L;
     private static final long MIN_LIVE_DURATION_MS = 1000L;
+    private static final long CLOSE_BUTTON_WINDOW_MS = 3000L;
+    private static final long VOICE_EXIT_WINDOW_MS = 3500L;
+
+    private static final Pattern EXIT_APP_PATTERN = Pattern.compile(
+            "^(?:"
+                    // Chinese (Simplified & Traditional)
+                    + "(?:请|請|帮我|幫我|给我|給我|直接|立刻|马上|馬上|现在|現在)?"
+                    + "(?:退出|关闭|關閉|关掉|關掉|结束|結束)"
+                    + "(?:这个|這個|整个|整個|一下)?"
+                    + "\\s*(?:gemini|杰米尼|傑米尼)"
+                    + "(?:吧|啊|呀|哦|了)?"
+                    // English
+                    + "|(?:please\\s+)?(?:exit|close|quit|shut\\s*down|leave|kill)"
+                    + "\\s+(?:the\\s+|this\\s+|entire\\s+|whole\\s+)?"
+                    + "gemini"
+                    // Japanese
+                    + "|(?:gemini|ジェミニ)\\s*を?(?:終了|閉じて|閉じる|終わって|終わる)(?:して|してください|してね)?"
+                    // Korean
+                    + "|(?:제미나이|gemini)\\s*(?:을|를)?\\s*(?:종료|닫아|닫기|꺼|꺼줘|나가|나가기)(?:해|해줘|해주세요|하세요)?"
+                    // Spanish
+                    + "|(?:por\\s+favor\\s+)?(?:salir\\s+de|cerrar)\\s+gemini"
+                    // French
+                    + "|(?:s'il\\s+(?:te|vous)\\s+plaît\\s+)?(?:quitter|fermer)\\s+gemini"
+                    // German
+                    + "|(?:bitte\\s+)?(?:gemini\\s+(?:beenden|schließen|schliessen)"
+                    + "|(?:beende|schließe|schliesse)\\s+gemini)"
+                    // Portuguese
+                    + "|(?:por\\s+favor\\s+)?(?:fechar\\s+|sair\\s+do\\s+)gemini"
+                    // Italian
+                    + "|(?:per\\s+favore\\s+)?(?:chiudi\\s+|esci\\s+da\\s+)gemini"
+                    // Russian
+                    + "|(?:пожалуйста\\s+)?(?:закрой|закрыть|выйди\\s+из|выйти\\s+из)\\s+(?:gemini|джемини|джеминай)"
+                    + ")$",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
 
     private static volatile long spoofUntil = 0L;
     private static volatile long liveStartedAt = 0L;
+    private static volatile long liveEndedAt = 0L;
+    private static volatile long lastCloseButtonAt = 0L;
+    private static volatile long lastExitCommandAt = 0L;
     private static volatile long lastAutoLiveAt = 0L;
+    private static volatile long lastInPlaceRewriteAt = 0L;
     private static volatile long lastHotwordBroadcastAt = 0L;
     private static volatile boolean liveServiceRunning = false;
     private static volatile boolean exitScheduled = false;
     private static volatile ClassLoader gsaLoader;
+    private static volatile WeakReference<Object> liveController = new WeakReference<>(null);
+    private static volatile long controllerStoppedAt = 0L;
 
     private static volatile String lastLocale = null;
     private static volatile int lastAccountId = -1;
+    private static volatile String activeChatUuid = null;
 
     private static final List<WeakReference<Activity>> trackedActivities = new ArrayList<>();
     private static final WeakHashMap<Activity, BroadcastReceiver> hotwordReceivers =
@@ -103,24 +156,479 @@ public final class LiveFix implements IXposedHookLoadPackage {
     private static volatile boolean cfgDefaultLive = true;
     private static volatile boolean cfgAutoAuth = true;
     private static volatile boolean cfgAutoExit = true;
+    private static volatile String cfgChineseMode = "off";
+    private static volatile boolean geminiVisible = false;
+    private static final WeakHashMap<android.widget.TextView, CharSequence> originalHints = new WeakHashMap<>();
+    private static final ThreadLocal<Boolean> updatingHint = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> convertingText = new ThreadLocal<>();
+    private static final android.icu.text.Transliterator TO_TRADITIONAL =
+            android.icu.text.Transliterator.getInstance("Hans-Hant");
+    private static final android.icu.text.Transliterator TO_SIMPLIFIED =
+            android.icu.text.Transliterator.getInstance("Hant-Hans");
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
+        if ("moe.debug.geminilive".equals(lp.packageName)) {
+            try {
+                XposedHelpers.findAndHookMethod("moe.debug.geminilive.SettingsActivity",
+                        lp.classLoader, "isModuleLoaded", new XC_MethodHook() {
+                            @Override protected void beforeHookedMethod(MethodHookParam param) {
+                                param.setResult(true);
+                            }
+                        });
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "settings activation check unavailable: " + t);
+            }
+            return;
+        }
         if (!TARGET_PKG.equals(lp.packageName)) {
             return;
         }
         gsaLoader = lp.classLoader;
         hookActivities(lp.classLoader);
+        hookLiveUiViewModel(lp.classLoader);
         hookKeyguard(lp.classLoader);
         hookLiveService(lp.classLoader);
         hookConversationModeLogs(lp.classLoader);
+        hookConflictingVoiceInput(lp.classLoader);
+        hookLiveMediaFocusLoss(lp.classLoader);
+        hookLiveController(lp.classLoader);
+        hookSuppressionTimeout(lp.classLoader);
+        hookTranscriptText(lp.classLoader);
+        hookChineseDisplay(lp.classLoader);
         hookVoiceInteraction(lp.classLoader);
         XposedBridge.log(TAG + "active in " + lp.processName);
+    }
+
+    // Google App 17.84.16: let Live continue when another audio client takes
+    // focus or asks it to duck. Other causes, especially calls, stay unchanged.
+    private static void hookLiveMediaFocusLoss(ClassLoader cl) {
+        try {
+            Class<?> observer = XposedHelpers.findClassIfExists("bpof", cl);
+            Class<?> focusException = XposedHelpers.findClassIfExists("bpoc", cl);
+            Class<?> unit = XposedHelpers.findClassIfExists("ihjt", cl);
+            if (observer == null || focusException == null || unit == null) return;
+            final Object result = XposedHelpers.getStaticObjectField(unit, "a");
+            XposedBridge.hookAllMethods(observer, "invokeSuspend", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    Throwable failure = param.getThrowable();
+                    if (failure == null || !focusException.isInstance(failure)) return;
+                    try {
+                        Object reason = XposedHelpers.getObjectField(failure, "a");
+                        if (!(reason instanceof Enum<?>)) return;
+                        String name = ((Enum<?>) reason).name();
+                        if ("REASON_LOST_TO_OTHER_CLIENT".equals(name)
+                                || "REASON_LOST_TRANSIENT_CAN_DUCK".equals(name)) {
+                            XposedBridge.log(TAG + "keeping Live active after audio focus loss: " + name);
+                            param.setResult(result);
+                        }
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + "audio focus handling unavailable: " + t);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "audio focus hook unavailable: " + t);
+        }
+    }
+
+    // Google App 17.84.16 may open regular voice input after an in-place Live
+    // rewrite, stealing focus from the just-started Live session. Let the
+    // surrounding coroutine finish normally while skipping that one mic open.
+    private static void hookConflictingVoiceInput(ClassLoader cl) {
+        try {
+            Class<?> openMic = XposedHelpers.findClassIfExists("aoxt", cl);
+            Class<?> voice = XposedHelpers.findClassIfExists(
+                    "com.google.android.apps.search.assistant.surfaces.voice.robin.AutoModality$Voice", cl);
+            Class<?> unit = XposedHelpers.findClassIfExists("ihjt", cl);
+            if (openMic == null || voice == null || unit == null) return;
+            final Object result = XposedHelpers.getStaticObjectField(unit, "a");
+            for (Method method : openMic.getDeclaredMethods()) {
+                Class<?>[] p = method.getParameterTypes();
+                if (!method.getName().equals("b") || p.length != 2 || p[0] != voice) continue;
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam param) {
+                        long elapsed = SystemClock.uptimeMillis() - lastInPlaceRewriteAt;
+                        if (lastInPlaceRewriteAt != 0L && elapsed >= 0L && elapsed < 1500L
+                                && defaultLiveEnabled() && isLiveSessionRunning()) {
+                            XposedBridge.log(TAG + "skipped competing voice input during Live launch");
+                            param.setResult(result);
+                        }
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "voice input conflict hook unavailable: " + t);
+        }
+    }
+
+    private static String convertChinese(String value) {
+        if (value == null || Boolean.TRUE.equals(convertingText.get())) return value;
+        try {
+            convertingText.set(true);
+            refreshConfig();
+            android.icu.text.Transliterator transform = "traditional".equals(cfgChineseMode)
+                    ? TO_TRADITIONAL : "simplified".equals(cfgChineseMode) ? TO_SIMPLIFIED : null;
+            if (transform == null) return value;
+            synchronized (transform) {
+                return transform.transliterate(value);
+            }
+        } catch (Throwable ignored) {
+            return value;
+        } finally {
+            convertingText.remove();
+        }
+    }
+
+    private static void hookChineseDisplay(ClassLoader cl) {
+        try {
+            Class<?> textView = XposedHelpers.findClassIfExists("android.widget.TextView", cl);
+            if (textView != null) XposedBridge.hookAllMethods(textView, "setHint", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    if (Boolean.TRUE.equals(updatingHint.get()) || param.args.length == 0
+                            || !(param.args[0] instanceof CharSequence)
+                            || !isChatHintView((View) param.thisObject)) return;
+                    CharSequence original = (CharSequence) param.args[0];
+                    synchronized (originalHints) {
+                        originalHints.put((android.widget.TextView) param.thisObject, original);
+                    }
+                    param.args[0] = convertHint(original);
+                }
+            });
+            if (textView != null) XposedBridge.hookAllMethods(textView, "setText", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!geminiVisible || param.thisObject instanceof android.widget.EditText
+                            || param.args.length == 0 || !(param.args[0] instanceof CharSequence)) return;
+                    CharSequence original = (CharSequence) param.args[0];
+                    String converted = convertChinese(original.toString());
+                    if (original instanceof android.text.Spanned) {
+                        if (converted.length() != original.length()) return;
+                        android.text.SpannableString styled = new android.text.SpannableString(converted);
+                        android.text.TextUtils.copySpansFrom((android.text.Spanned) original, 0,
+                                original.length(), Object.class, styled, 0);
+                        param.args[0] = styled;
+                    } else {
+                        param.args[0] = converted;
+                    }
+                }
+            });
+            Class<?> annotated = XposedHelpers.findClassIfExists("androidx.compose.ui.text.AnnotatedString", cl);
+            if (annotated != null) XposedBridge.hookAllConstructors(annotated, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!geminiVisible || param.args.length == 0 || !(param.args[0] instanceof String)) return;
+                    for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+                        String name = frame.getClassName();
+                        if (name.contains("TextField") || name.contains("text.input")) return;
+                    }
+                    String original = (String) param.args[0];
+                    String converted = convertChinese(original);
+                    // Compose ranges use character offsets; never invalidate them.
+                    if (converted.length() == original.length()) param.args[0] = converted;
+                }
+            });
+            // Google App 17.84.16 obfuscates Compose AnnotatedString to kbi.
+            // Convert the value passed to the display node, preserving its ranges;
+            // do not mutate the source object used by editing or application logic.
+            final Class<?> annotatedObfuscated = XposedHelpers.findClassIfExists("kbi", cl);
+            Class<?> textNode = XposedHelpers.findClassIfExists("fzj", cl);
+            if (annotatedObfuscated != null && textNode != null) {
+                XC_MethodHook displayHook = new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam param) {
+                        if (!geminiVisible || param.args.length == 0
+                                || !annotatedObfuscated.isInstance(param.args[0])) return;
+                        try {
+                            Object original = param.args[0];
+                            String text = (String) XposedHelpers.getObjectField(original, "b");
+                            String converted = convertChinese(text);
+                            if (text == null || converted == null || text.equals(converted)
+                                    || text.length() != converted.length()) return;
+                            Object ranges = XposedHelpers.getObjectField(original, "a");
+                            param.args[0] = XposedHelpers.newInstance(
+                                    annotatedObfuscated, ranges, converted);
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + "Chinese Compose conversion failed: " + t);
+                        }
+                    }
+                };
+                XposedBridge.hookAllConstructors(textNode, displayHook);
+                for (Method method : textNode.getDeclaredMethods()) {
+                    Class<?>[] params = method.getParameterTypes();
+                    if (method.getName().equals("w") && params.length == 1
+                            && params[0] == annotatedObfuscated) {
+                        XposedBridge.hookMethod(method, displayHook);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "Chinese display hook unavailable: " + t);
+        }
+    }
+
+    private static boolean isChatHintView(View view) {
+        try {
+            String id = view.getResources().getResourceEntryName(view.getId());
+            return id.startsWith("assistant_robin_input_collapsed_text")
+                    || id.startsWith("assistant_robin_input_expanded_text");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static CharSequence convertHint(CharSequence original) {
+        if (original == null) return null;
+        String result = convertChinese(original.toString());
+        if (original instanceof android.text.Spanned) {
+            if (result.length() != original.length()) return original;
+            android.text.SpannableString styled = new android.text.SpannableString(result);
+            android.text.TextUtils.copySpansFrom((android.text.Spanned) original, 0,
+                    original.length(), Object.class, styled, 0);
+            return styled;
+        }
+        return result;
+    }
+
+    private static void refreshChatHints(View view) {
+        if (view == null) return;
+        if (view instanceof android.widget.TextView && isChatHintView(view)) {
+            android.widget.TextView input = (android.widget.TextView) view;
+            CharSequence original;
+            synchronized (originalHints) {
+                original = originalHints.get(input);
+                if (original == null) {
+                    original = input.getHint();
+                    if (original != null) originalHints.put(input, original);
+                }
+            }
+            if (original != null) {
+                try {
+                    updatingHint.set(true);
+                    input.setHint(convertHint(original));
+                } finally {
+                    updatingHint.remove();
+                }
+            }
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) refreshChatHints(group.getChildAt(i));
+        }
+    }
+
+    // Capture the controller that starts Live, so an explicit exit command can
+    // use Google's own stop path before removing the Gemini activity.
+    private static void hookLiveController(ClassLoader cl) {
+        try {
+            Class<?> controller = XposedHelpers.findClassIfExists("bplu", cl);
+            if (controller == null) return;
+            for (Method method : controller.getDeclaredMethods()) {
+                if (!method.getName().equals("E") || method.getParameterTypes().length != 14) continue;
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam param) {
+                        liveController = new WeakReference<>(param.thisObject);
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "Live controller hook unavailable: " + t);
+        }
+    }
+
+    // Google App 17.84.16 suppression service. Cap non-Live timeouts to 1 s.
+    private static void hookSuppressionTimeout(ClassLoader cl) {
+        try {
+            final Class<?> service = XposedHelpers.findClassIfExists("fnkb", cl);
+            final Class<?> request = XposedHelpers.findClassIfExists("fnju", cl);
+            final Class<?> converter = XposedHelpers.findClassIfExists("hszf", cl);
+            final Class<?> duration = XposedHelpers.findClassIfExists("j$.time.Duration", cl);
+            if (service == null || request == null || converter == null || duration == null) return;
+            for (Method method : service.getDeclaredMethods()) {
+                Class<?>[] p = method.getParameterTypes();
+                if (!method.getName().equals("b") || p.length != 1 || p[0] != request) continue;
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object original = param.args[0];
+                            // Proto reason 2 means ROBIN_CONVERSATION_MODE_ACTIVE.
+                            if (original == null || XposedHelpers.getIntField(original, "d") == 2) return;
+                            int flags = XposedHelpers.getIntField(original, "b");
+                            Object limit = (flags & 8) != 0
+                                    ? XposedHelpers.getObjectField(original, "f")
+                                    : XposedHelpers.getObjectField(param.thisObject, "f");
+                            if (limit == null) return;
+                            Object oldDuration = XposedHelpers.callStaticMethod(converter, "c", limit);
+                            long millis = ((Number) XposedHelpers.callMethod(oldDuration, "toMillis")).longValue();
+                            if (millis <= 1000L) return;
+                            Object shortDuration = XposedHelpers.callStaticMethod(duration, "ofMillis", 1000L);
+                            Object shortProto = XposedHelpers.callStaticMethod(converter, "a", shortDuration);
+                            Object builder = XposedHelpers.callMethod(original, "toBuilder");
+                            XposedHelpers.callMethod(builder, "copyOnWrite");
+                            Object mutable = XposedHelpers.getObjectField(builder, "instance");
+                            XposedHelpers.setObjectField(mutable, "f", shortProto);
+                            XposedHelpers.setIntField(mutable, "b", XposedHelpers.getIntField(mutable, "b") | 8);
+                            param.args[0] = XposedHelpers.callMethod(builder, "build");
+                            XposedBridge.log(TAG + "suppression timeout capped " + millis + "ms -> 1000ms");
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + "suppression timeout change failed: " + t);
+                        }
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "suppression timeout hook unavailable: " + t);
+        }
+    }
+
+
+    /**
+     * Tracks the ChatControllerId UUID of the currently active chat page via the
+     * unobfuscated LiveUiViewModel and ChatControllerId classes.
+     */
+    private static void hookLiveUiViewModel(ClassLoader cl) {
+        try {
+            final Class<?> vmClass = XposedHelpers.findClassIfExists(LIVE_UI_VIEW_MODEL, cl);
+            final Class<?> chatIdClass = XposedHelpers.findClassIfExists(CHAT_CONTROLLER_ID, cl);
+            if (vmClass == null || chatIdClass == null) {
+                return;
+            }
+
+            Method getter = null;
+            for (Method m : vmClass.getDeclaredMethods()) {
+                if (m.getParameterTypes().length == 0
+                        && chatIdClass.equals(m.getReturnType())) {
+                    m.setAccessible(true);
+                    getter = m;
+                    break;
+                }
+            }
+            final Method chatIdGetter = getter;
+
+            Field uuidFld = null;
+            for (Field f : chatIdClass.getDeclaredFields()) {
+                if (!Modifier.isStatic(f.getModifiers()) && UUID.class.equals(f.getType())) {
+                    f.setAccessible(true);
+                    uuidFld = f;
+                    break;
+                }
+            }
+            final Field uuidField = uuidFld;
+
+            for (Method m : vmClass.getDeclaredMethods()) {
+                if (Modifier.isStatic(m.getModifiers()) || !Void.TYPE.equals(m.getReturnType())) {
+                    continue;
+                }
+                Class<?>[] params = m.getParameterTypes();
+                // Hook 2-arg (ChatControllerId, Lbope) method and 1-arg lifecycle check G(Lxwj;)
+                if (params.length == 2 && chatIdClass.equals(params[0])) {
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            recordChatControllerId(param.args[0], uuidField);
+                        }
+                    });
+                } else if (params.length == 1
+                        && !params[0].isPrimitive()
+                        && !params[0].getName().startsWith("java.")) {
+                    final String paramTypeName = params[0].getName();
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (Looper.myLooper() != Looper.getMainLooper()
+                                    || chatIdGetter == null) {
+                                return;
+                            }
+                            // Skip startSession(Lbope) overload; only capture from lifecycle check
+                            if (param.args[0] != null
+                                    && param.args[0].getClass().getSuperclass() != null
+                                    && paramTypeName.length() <= 6) {
+                                try {
+                                    Object chatId = chatIdGetter.invoke(param.thisObject);
+                                    recordChatControllerId(chatId, uuidField);
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "LiveUiViewModel hook failed: " + t);
+        }
+    }
+
+    private static void recordChatControllerId(Object chatIdObj, Field uuidField) {
+        if (chatIdObj == null) {
+            return;
+        }
+        try {
+            String uuidStr = null;
+            if (uuidField != null) {
+                Object u = uuidField.get(chatIdObj);
+                if (u != null) {
+                    uuidStr = u.toString();
+                }
+            }
+            if (uuidStr != null && !uuidStr.isEmpty()) {
+                activeChatUuid = uuidStr;
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private static void hookActivities(ClassLoader cl) {
         try {
             Class<?> activityClass = XposedHelpers.findClass("android.app.Activity", cl);
+
+            // Rewrite incoming in-app hotword Intents BEFORE MainActivity.onNewIntent runs!
+            // Letting onNewIntent execute normally with the rewritten ConversationMode args
+            // preserves all hotword lifecycle tokens (so future hotwords never get suppressed),
+            // avoids ZeroState ("Showing the cached Home" + STT mic conflict), and binds
+            // directly to the currently open chat's ChatControllerId.
+            Class<?> instrClass = XposedHelpers.findClassIfExists(
+                    "android.app.Instrumentation", cl);
+            if (instrClass != null) {
+                XposedBridge.hookAllMethods(
+                        instrClass, "callActivityOnNewIntent", new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                try {
+                                    if (param.args.length < 2
+                                            || !(param.args[0] instanceof Activity)
+                                            || !(param.args[1] instanceof Intent)) {
+                                        return;
+                                    }
+                                    Activity activity = (Activity) param.args[0];
+                                    if (!activity.getClass().getName().contains(MAIN_ACTIVITY)) {
+                                        return;
+                                    }
+                                    Intent intent = (Intent) param.args[1];
+                                    cacheIntentMetadata(intent);
+                                    if (!defaultLiveEnabled()
+                                            || isLiveSessionRunning()
+                                            || !isHotwordMainIntent(intent)) {
+                                        return;
+                                    }
+                                    if (!autoAuthEnabled() && isLocked(activity)) {
+                                        return;
+                                    }
+                                    String chatUuid = isExistingChatVisible(activity)
+                                            ? activeChatUuid : null;
+                                    if (rewriteIntentToConversationMode(
+                                            activity, intent, chatUuid)) {
+                                        long now = SystemClock.uptimeMillis();
+                                        lastInPlaceRewriteAt = now;
+                                        lastAutoLiveAt = now;
+                                        exitScheduled = false;
+                                        XposedBridge.log(TAG
+                                                + "rewrote in-app hotword onNewIntent to Live (chat="
+                                                + (chatUuid != null ? chatUuid : "new") + ")");
+                                    }
+                                } catch (Throwable t) {
+                                    XposedBridge.log(TAG
+                                            + "callActivityOnNewIntent rewrite failed: " + t);
+                                }
+                            }
+                        });
+            }
 
             XposedBridge.hookAllMethods(activityClass, "onCreate", new XC_MethodHook() {
                 @Override
@@ -183,10 +691,6 @@ public final class LiveFix implements IXposedHookLoadPackage {
                             if (isConversationModeIntent(intent)) {
                                 exitScheduled = false;
                                 maybeShowOverKeyguard(activity, intent);
-                            } else if (defaultLiveEnabled()
-                                    && !isLiveSessionRunning()
-                                    && isHotwordMainIntent(intent)) {
-                                launchLiveFromMain(activity, intent, "main-onNewIntent");
                             }
                         } else if (name.contains(FLOATY_ACTIVITY)) {
                             maybeAutoLive(activity, intent);
@@ -205,8 +709,17 @@ public final class LiveFix implements IXposedHookLoadPackage {
                         if (!activity.getClass().getName().contains(MAIN_ACTIVITY)) {
                             return;
                         }
+                        geminiVisible = true;
+                        final View decor = activity.getWindow() == null ? null : activity.getWindow().getDecorView();
+                        if (decor != null) {
+                            decor.post(() -> refreshChatHints(decor));
+                            decor.postDelayed(() -> refreshChatHints(decor), 500L);
+                        }
                         trackActivity(activity);
                         ensureStateReceiverRegistered(activity.getApplicationContext());
+                        try {
+                            activity.getContentResolver().call(Config.CONTENT_URI, "heartbeat", null, null);
+                        } catch (Throwable ignored) { }
                         registerHotwordReceiver(activity);
                         Intent intent = activity.getIntent();
                         cacheIntentMetadata(intent);
@@ -223,6 +736,7 @@ public final class LiveFix implements IXposedHookLoadPackage {
                     try {
                         Activity activity = (Activity) param.thisObject;
                         if (activity.getClass().getName().contains(MAIN_ACTIVITY)) {
+                            geminiVisible = false;
                             unregisterHotwordReceiver(activity);
                         }
                     } catch (Throwable t) {
@@ -236,11 +750,123 @@ public final class LiveFix implements IXposedHookLoadPackage {
     }
 
     /**
-     * Hooks VoiceInteractionService.showSession and VoiceInteractionSession.doShow/onShow
-     * (in GSA's :interactor process) so that when "Hey Google" is spoken while Gemini's
-     * MainActivity is already in the foreground (where GSA would normally trigger in-app
-     * speech-to-text instead of launching FloatyActivity), we notify MainActivity to
-     * enter Live mode directly.
+     * Mutates an incoming hotword Intent in-place so its robin_router_args becomes
+     * RobinRouterArgs$FullScreen$ConversationMode(Lbope) while keeping all original
+     * hotword/invocation extras intact. When chatUuid is non-null, sets Lbope.c = chatUuid
+     * (and bitmask Lbope.b |= 1) so GSA starts Live inside that exact existing chat.
+     */
+    private static boolean rewriteIntentToConversationMode(
+            Activity activity, Intent intent, String chatUuid) {
+        try {
+            ClassLoader loader = gsaLoader != null ? gsaLoader : activity.getClassLoader();
+            Parcelable routerArgs = buildConversationModeArgs(loader, chatUuid);
+            if (routerArgs == null) {
+                return false;
+            }
+            intent.putExtra("robin_router_args", routerArgs);
+            intent.putExtra("lumi_t", true);
+            intent.putExtra("ROBIN_DEEPLINK_CONVERSATION", false);
+            intent.putExtra("showFullScreen", true);
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "rewriteIntentToConversationMode failed: " + t);
+            return false;
+        }
+    }
+
+    private static Parcelable buildConversationModeArgs(ClassLoader loader, String chatUuid) {
+        try {
+            Class<?> cmClass = XposedHelpers.findClass(ROUTER_ARGS_CONVERSATION_MODE, loader);
+            Object defaultCm = XposedHelpers.newInstance(cmClass);
+            if (chatUuid == null || chatUuid.isEmpty()) {
+                return (Parcelable) defaultCm;
+            }
+
+            // Find the single non-static proto field (Lbope) on ConversationMode.
+            Field protoField = null;
+            for (Field f : cmClass.getDeclaredFields()) {
+                if (!Modifier.isStatic(f.getModifiers())) {
+                    f.setAccessible(true);
+                    protoField = f;
+                    break;
+                }
+            }
+            if (protoField == null) {
+                return (Parcelable) defaultCm;
+            }
+            Object defaultProto = protoField.get(defaultCm);
+            if (defaultProto == null) {
+                return (Parcelable) defaultCm;
+            }
+
+            // GeneratedMessageLite.createBuilder() / copyOnWrite() / instance / build()
+            Object builder = XposedHelpers.callMethod(defaultProto, "createBuilder");
+            XposedHelpers.callMethod(builder, "copyOnWrite");
+            Object instance = XposedHelpers.getObjectField(builder, "instance");
+
+            Field bitmaskField = null;
+            Field chatIdStrField = null;
+            for (Field f : instance.getClass().getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) {
+                    continue;
+                }
+                if (bitmaskField == null && Integer.TYPE.equals(f.getType())) {
+                    f.setAccessible(true);
+                    bitmaskField = f;
+                } else if (chatIdStrField == null && String.class.equals(f.getType())) {
+                    f.setAccessible(true);
+                    chatIdStrField = f;
+                }
+                if (bitmaskField != null && chatIdStrField != null) {
+                    break;
+                }
+            }
+            if (bitmaskField == null || chatIdStrField == null) {
+                return (Parcelable) defaultCm;
+            }
+
+            int bits = bitmaskField.getInt(instance);
+            bitmaskField.setInt(instance, bits | 1);
+            chatIdStrField.set(instance, chatUuid);
+
+            Object builtProto = XposedHelpers.callMethod(builder, "build");
+            Constructor<?> ctor = cmClass.getDeclaredConstructor(protoField.getType());
+            ctor.setAccessible(true);
+            return (Parcelable) ctor.newInstance(builtProto);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "buildConversationModeArgs with chatUuid failed: " + t);
+            try {
+                Class<?> cmClass = XposedHelpers.findClass(ROUTER_ARGS_CONVERSATION_MODE, loader);
+                return (Parcelable) XposedHelpers.newInstance(cmClass);
+            } catch (Throwable inner) {
+                return null;
+            }
+        }
+    }
+
+    private static boolean isExistingChatVisible(Activity activity) {
+        try {
+            View root = activity.getWindow() == null ? null : activity.getWindow().getDecorView();
+            if (root == null) {
+                return false;
+            }
+            int containerId = activity.getResources().getIdentifier(
+                    "assistant_robin_chat_history_container", "id", TARGET_PKG);
+            if (containerId != 0 && findVisibleViewById(root, containerId) != null) {
+                return true;
+            }
+            int listId = activity.getResources().getIdentifier(
+                    "assistant_robin_chat_history_list", "id", TARGET_PKG);
+            return listId != 0 && findVisibleViewById(root, listId) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Fallback hook on VoiceInteractionService / VoiceInteractionSession in case a
+     * device/GSA build triggers in-app hotword without delivering MainActivity.onNewIntent.
+     * Waits 600ms so callActivityOnNewIntent always takes precedence when present.
      */
     private static void hookVoiceInteraction(ClassLoader cl) {
         try {
@@ -354,15 +980,31 @@ public final class LiveFix implements IXposedHookLoadPackage {
                     if (!defaultLiveEnabled() || isLiveSessionRunning()) {
                         return;
                     }
-                    if (activity.isFinishing() || activity.isDestroyed()) {
-                        return;
-                    }
-                    if (!autoAuthEnabled() && isLocked(activity)) {
-                        return;
-                    }
-                    String reason = intent.getStringExtra(EXTRA_REASON);
-                    launchLiveFromMain(activity, activity.getIntent(),
-                            "in-app-hotword:" + reason);
+                    final String reason = intent.getStringExtra(EXTRA_REASON);
+                    // Wait 600ms: in normal GSA flow, callActivityOnNewIntent intercepts
+                    // and rewrites the Intent within ~50ms, setting lastInPlaceRewriteAt.
+                    new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            long now = SystemClock.uptimeMillis();
+                            if (now - lastInPlaceRewriteAt < 2000L
+                                    || now - lastAutoLiveAt < AUTO_LIVE_DEBOUNCE_MS) {
+                                return;
+                            }
+                            if (activity.isFinishing() || activity.isDestroyed()
+                                    || !defaultLiveEnabled() || isLiveSessionRunning()) {
+                                return;
+                            }
+                            if (!autoAuthEnabled() && isLocked(activity)) {
+                                return;
+                            }
+                            if (tryClickInAppLiveButton(activity)) {
+                                lastAutoLiveAt = now;
+                                XposedBridge.log(TAG + "fallback clicked in-chat Live button ("
+                                        + reason + ")");
+                            }
+                        }
+                    }, 600L);
                 }
             };
             IntentFilter filter = new IntentFilter(ACTION_HOTWORD_WAKE);
@@ -402,11 +1044,23 @@ public final class LiveFix implements IXposedHookLoadPackage {
                         if (ACTION_LIVE_STARTED.equals(action)) {
                             liveServiceRunning = true;
                             liveStartedAt = SystemClock.uptimeMillis();
+                            liveEndedAt = 0L;
+                            lastExitCommandAt = 0L;
                             exitScheduled = false;
                         } else if (ACTION_LIVE_ENDED.equals(action)) {
+                            long now = SystemClock.uptimeMillis();
                             liveServiceRunning = false;
-                            String reason = intent.getStringExtra(EXTRA_REASON);
-                            scheduleAutoExit("broadcast:" + reason);
+                            liveEndedAt = now;
+                            if (lastCloseButtonAt != 0L
+                                    && (now - lastCloseButtonAt) < CLOSE_BUTTON_WINDOW_MS) {
+                                return;
+                            }
+                            if (lastExitCommandAt != 0L
+                                    && lastExitCommandAt >= liveStartedAt
+                                    && (now - lastExitCommandAt) < VOICE_EXIT_WINDOW_MS) {
+                                String reason = intent.getStringExtra(EXTRA_REASON);
+                                scheduleAutoExit("broadcast:" + reason);
+                            }
                         }
                     }
                 };
@@ -430,37 +1084,69 @@ public final class LiveFix implements IXposedHookLoadPackage {
         }
     }
 
-    private static void launchLiveFromMain(
-            final Activity activity, final Intent srcIntent, final String reason) {
-        long now = SystemClock.uptimeMillis();
-        if (now - lastAutoLiveAt < AUTO_LIVE_DEBOUNCE_MS) {
-            return;
-        }
-        lastAutoLiveAt = now;
-        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                if (activity.isFinishing() || activity.isDestroyed()) {
-                    return;
+    private static boolean tryClickInAppLiveButton(Activity activity) {
+        return tryTapViewByIds(activity,
+                "assistant_robin_input_voice_chat_button_compose",
+                "assistant_robin_input_voice_chat_button");
+    }
+
+    private static boolean tryTapViewByIds(Activity activity, String... idNames) {
+        try {
+            View root = activity.getWindow() == null ? null : activity.getWindow().getDecorView();
+            if (root == null) {
+                return false;
+            }
+            for (String idName : idNames) {
+                int resId = activity.getResources().getIdentifier(idName, "id", TARGET_PKG);
+                if (resId == 0) {
+                    continue;
                 }
-                if (!defaultLiveEnabled() || isLiveSessionRunning()) {
-                    return;
+                View view = findVisibleViewById(root, resId);
+                if (view == null) {
+                    continue;
                 }
-                if (!autoAuthEnabled() && isLocked(activity)) {
-                    return;
-                }
+                long downTime = SystemClock.uptimeMillis();
+                float cx = view.getWidth() / 2f;
+                float cy = view.getHeight() / 2f;
+                MotionEvent down = MotionEvent.obtain(
+                        downTime, downTime, MotionEvent.ACTION_DOWN, cx, cy, 0);
+                MotionEvent up = MotionEvent.obtain(
+                        downTime, downTime + 25L, MotionEvent.ACTION_UP, cx, cy, 0);
                 try {
-                    Intent live = buildLiveIntent(activity, srcIntent);
-                    if (autoAuthEnabled() && isLocked(activity)) {
-                        spoofUntil = SystemClock.uptimeMillis() + SPOOF_MS;
-                    }
-                    XposedBridge.log(TAG + "launching Live from MainActivity (" + reason + ")");
-                    activity.startActivity(live);
-                } catch (Throwable t) {
-                    XposedBridge.log(TAG + "in-app auto-Live failed: " + t);
+                    view.dispatchTouchEvent(down);
+                    view.dispatchTouchEvent(up);
+                } finally {
+                    down.recycle();
+                    up.recycle();
+                }
+                return true;
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "synthetic tap failed: " + t);
+        }
+        return false;
+    }
+
+    private static View findVisibleViewById(View node, int resId) {
+        if (node == null || node.getVisibility() != View.VISIBLE) {
+            return null;
+        }
+        if (node.getId() == resId
+                && node.isShown()
+                && node.getWidth() > 0
+                && node.getHeight() > 0) {
+            return node;
+        }
+        if (node instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) node;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View found = findVisibleViewById(group.getChildAt(i), resId);
+                if (found != null) {
+                    return found;
                 }
             }
-        }, 150L);
+        }
+        return null;
     }
 
     private static void maybeAutoLive(final Activity activity, final Intent floatyIntent) {
@@ -491,7 +1177,7 @@ public final class LiveFix implements IXposedHookLoadPackage {
                         return;
                     }
                     try {
-                        Intent live = buildLiveIntent(activity, floatyIntent);
+                        Intent live = buildLiveIntent(activity, floatyIntent, null);
                         if (autoAuthEnabled()) {
                             spoofUntil = SystemClock.uptimeMillis() + SPOOF_MS;
                         }
@@ -526,7 +1212,7 @@ public final class LiveFix implements IXposedHookLoadPackage {
         }
     }
 
-    private static Intent buildLiveIntent(Activity activity, Intent src) {
+    private static Intent buildLiveIntent(Activity activity, Intent src, String chatUuid) {
         Intent intent = new Intent();
         intent.setClassName(TARGET_PKG, MAIN_ACTIVITY);
 
@@ -548,14 +1234,12 @@ public final class LiveFix implements IXposedHookLoadPackage {
         }
 
         ClassLoader loader = gsaLoader != null ? gsaLoader : activity.getClassLoader();
-        Class<?> conversationMode = XposedHelpers.findClass(
-                ROUTER_ARGS_CONVERSATION_MODE, loader);
-        Object routerArgs = XposedHelpers.newInstance(conversationMode);
+        Parcelable routerArgs = buildConversationModeArgs(loader, chatUuid);
 
         intent.putExtra("primary_locale", locale);
         intent.putExtra("lumi_t", true);
         intent.putExtra("account_id", account);
-        intent.putExtra("robin_router_args", (Parcelable) routerArgs);
+        intent.putExtra("robin_router_args", routerArgs);
         intent.putExtra("ROBIN_DEEPLINK_CONVERSATION", false);
         intent.putExtra("showFullScreen", true);
         intent.putExtra("tracing_intent_id", System.nanoTime());
@@ -569,7 +1253,6 @@ public final class LiveFix implements IXposedHookLoadPackage {
             if (!autoAuthEnabled() || !isConversationModeIntent(intent)) {
                 return;
             }
-            // Keep treating the device as unlocked while Live is on screen.
             spoofUntil = SystemClock.uptimeMillis() + SPOOF_MS;
             setShowWhenLocked(activity);
         } catch (Throwable t) {
@@ -671,11 +1354,6 @@ public final class LiveFix implements IXposedHookLoadPackage {
         }
     }
 
-    /**
-     * Hooks android.app.Service lifecycle and foreground-stop methods to reliably
-     * detect LiveService start and stop even if LiveService stays bound (so onDestroy
-     * is delayed) or runs in a separate GSA process from MainActivity.
-     */
     private static void hookLiveService(ClassLoader cl) {
         try {
             Class<?> serviceClass = XposedHelpers.findClass("android.app.Service", cl);
@@ -754,13 +1432,6 @@ public final class LiveFix implements IXposedHookLoadPackage {
                                 || name.contains("ConversationModeService")));
     }
 
-    /**
-     * Newer GSA versions (e.g. 17.84+) run Gemini Live in-process via
-     * ConversationModeControllerImplV3 without starting LiveService, and
-     * obfuscate the controller class names. Hook android.util.Log.i to detect
-     * the unobfuscated ConversationMode start/stop log markers reliably across
-     * GSA updates.
-     */
     private static void hookConversationModeLogs(ClassLoader cl) {
         try {
             Class<?> logClass = XposedHelpers.findClass("android.util.Log", cl);
@@ -771,6 +1442,13 @@ public final class LiveFix implements IXposedHookLoadPackage {
                         return;
                     }
                     String msg = (String) param.args[1];
+                    if (msg.contains("#CM#") && msg.contains("Controller stopped with reason")) {
+                        controllerStoppedAt = SystemClock.uptimeMillis();
+                    }
+                    if (msg.indexOf("onCloseButtonClick") >= 0) {
+                        lastCloseButtonAt = SystemClock.uptimeMillis();
+                        return;
+                    }
                     if (msg.indexOf("#CM#") < 0 && msg.indexOf("ConversationMode") < 0) {
                         return;
                     }
@@ -784,7 +1462,9 @@ public final class LiveFix implements IXposedHookLoadPackage {
                             || (msg.contains("Suppress hotword for ConversationMode")
                                     && msg.contains(". End"))) {
                         markLiveSessionEnded(
-                                AndroidAppHelper.currentApplication(), "cm-log-stop");
+                                AndroidAppHelper.currentApplication(),
+                                msg.contains("#CM#") && msg.contains("Controller stopped with reason")
+                                        ? "cm-controller-stopped" : "cm-log-stop");
                     }
                 }
             });
@@ -793,9 +1473,78 @@ public final class LiveFix implements IXposedHookLoadPackage {
         }
     }
 
+    private static void hookTranscriptText(ClassLoader cl) {
+        try {
+            Class<?> textViewClass = XposedHelpers.findClassIfExists(
+                    "android.widget.TextView", cl);
+            if (textViewClass != null) {
+                XposedBridge.hookAllMethods(textViewClass, "setText", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (param.args.length > 0 && param.args[0] instanceof CharSequence) {
+                            inspectPossibleExitCommand((CharSequence) param.args[0], "TextView");
+                        }
+                    }
+                });
+            }
+
+            Class<?> annotatedStringClass = XposedHelpers.findClassIfExists(
+                    "androidx.compose.ui.text.AnnotatedString", cl);
+            if (annotatedStringClass != null) {
+                XposedBridge.hookAllConstructors(annotatedStringClass, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (param.args.length > 0 && param.args[0] instanceof String) {
+                            inspectPossibleExitCommand((String) param.args[0], "Compose");
+                        }
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "transcript text hook failed: " + t);
+        }
+    }
+
+    private static void inspectPossibleExitCommand(CharSequence raw, String source) {
+        if (raw == null || !autoExitEnabled()) {
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        boolean inLive = liveServiceRunning;
+        boolean justEnded = liveEndedAt != 0L && (now - liveEndedAt) < VOICE_EXIT_WINDOW_MS;
+        if (!inLive && !justEnded) {
+            return;
+        }
+        if (lastCloseButtonAt != 0L && (now - lastCloseButtonAt) < CLOSE_BUTTON_WINDOW_MS) {
+            return;
+        }
+        int len = raw.length();
+        if (len < 2 || len > 48) {
+            return;
+        }
+        String normalized = normalizeCommand(raw.toString());
+        if (normalized.isEmpty() || !EXIT_APP_PATTERN.matcher(normalized).matches()) {
+            return;
+        }
+        lastExitCommandAt = now;
+        XposedBridge.log(TAG + "exit-app voice command detected via " + source
+                + ": \"" + normalized + "\"");
+        scheduleAutoExit("voice-exit-app:" + source);
+    }
+
+    private static String normalizeCommand(String input) {
+        String s = input.trim();
+        s = s.replaceAll("^[\\p{Punct}\\s，。！？、；：「」『』（）【】《》…—~]+", "");
+        s = s.replaceAll("[\\p{Punct}\\s，。！？、；：「」『』（）【】《》…—~]+$", "");
+        s = s.replaceAll("\\s+", " ");
+        return s;
+    }
+
     private static void markLiveSessionStarted(Context ctx) {
         liveServiceRunning = true;
         liveStartedAt = SystemClock.uptimeMillis();
+        liveEndedAt = 0L;
+        lastExitCommandAt = 0L;
         exitScheduled = false;
         if (ctx != null) {
             try {
@@ -810,7 +1559,8 @@ public final class LiveFix implements IXposedHookLoadPackage {
     private static void markLiveSessionEnded(Context ctx, String reason) {
         long now = SystemClock.uptimeMillis();
         boolean isDestroy = "onDestroy".equals(reason);
-        if (liveStartedAt != 0L && now - liveStartedAt < MIN_LIVE_DURATION_MS) {
+        if (liveStartedAt != 0L && now - liveStartedAt < MIN_LIVE_DURATION_MS
+                && !"cm-controller-stopped".equals(reason)) {
             if (isDestroy) {
                 liveServiceRunning = false;
             }
@@ -820,6 +1570,7 @@ public final class LiveFix implements IXposedHookLoadPackage {
             return;
         }
         liveServiceRunning = false;
+        liveEndedAt = now;
         if (ctx != null) {
             try {
                 Intent intent = new Intent(ACTION_LIVE_ENDED);
@@ -829,7 +1580,14 @@ public final class LiveFix implements IXposedHookLoadPackage {
             } catch (Throwable ignored) {
             }
         }
-        scheduleAutoExit(reason);
+        if (lastCloseButtonAt != 0L && (now - lastCloseButtonAt) < CLOSE_BUTTON_WINDOW_MS) {
+            XposedBridge.log(TAG + "Live closed via X button; staying in Gemini");
+            return;
+        }
+        if (lastExitCommandAt != 0L && lastExitCommandAt >= liveStartedAt
+                && (now - lastExitCommandAt) < VOICE_EXIT_WINDOW_MS) {
+            scheduleAutoExit(reason);
+        }
     }
 
     private static boolean isLiveSessionRunning() {
@@ -892,31 +1650,68 @@ public final class LiveFix implements IXposedHookLoadPackage {
             new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
                 @Override
                 public void run() {
-                    try {
-                        spoofUntil = 0L;
-                        for (Activity activity : targets) {
-                            if (activity != null
-                                    && !activity.isFinishing()
-                                    && !activity.isDestroyed()) {
-                                clearShowWhenLocked(activity);
-                                try {
-                                    activity.finishAndRemoveTask();
-                                } catch (Throwable ignored) {
-                                    activity.finish();
-                                }
-                                try {
-                                    activity.finishAffinity();
-                                } catch (Throwable ignored) {
-                                }
-                            }
-                        }
-                    } catch (Throwable t) {
-                        XposedBridge.log(TAG + "auto-exit failed: " + t);
-                    }
+                    stopLiveBeforeExit(targets);
                 }
             }, 350L);
         } catch (Throwable t) {
             XposedBridge.log(TAG + "auto-exit handling failed: " + t);
+        }
+    }
+
+    private static void stopLiveBeforeExit(final List<Activity> targets) {
+        if (!liveServiceRunning) {
+            finishExitTargets(targets);
+            return;
+        }
+        try {
+            Object controller = liveController.get();
+            Class<?> reasons = XposedHelpers.findClassIfExists("bpka", gsaLoader);
+            if (controller == null || reasons == null) {
+                exitScheduled = false;
+                XposedBridge.log(TAG + "cannot exit: active Live controller unavailable");
+                return;
+            }
+            final long requestedAt = SystemClock.uptimeMillis();
+            Object closeReason = XposedHelpers.getStaticObjectField(reasons, "CLOSE_BUTTON");
+            XposedHelpers.callMethod(controller, "s", closeReason, true, null, null, true, null);
+            final Handler handler = new Handler(Looper.getMainLooper());
+            handler.post(new Runnable() {
+                @Override public void run() {
+                    if (controllerStoppedAt >= requestedAt) {
+                        finishExitTargets(targets);
+                    } else if (SystemClock.uptimeMillis() - requestedAt < 5000L) {
+                        handler.postDelayed(this, 100L);
+                    } else {
+                        exitScheduled = false;
+                        XposedBridge.log(TAG + "cannot exit: Live stop not confirmed");
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            exitScheduled = false;
+            XposedBridge.log(TAG + "cannot stop Live before exit: " + t);
+        }
+    }
+
+    private static void finishExitTargets(List<Activity> targets) {
+        try {
+            spoofUntil = 0L;
+            for (Activity activity : targets) {
+                if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
+                    clearShowWhenLocked(activity);
+                    try {
+                        activity.finishAndRemoveTask();
+                    } catch (Throwable ignored) {
+                        activity.finish();
+                    }
+                    try {
+                        activity.finishAffinity();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "auto-exit failed: " + t);
         }
     }
 
@@ -968,6 +1763,7 @@ public final class LiveFix implements IXposedHookLoadPackage {
         boolean defaultLive = Config.DEFAULT_ENABLED;
         boolean autoAuth = Config.DEFAULT_ENABLED;
         boolean autoExit = Config.DEFAULT_ENABLED;
+        String chineseMode = "off";
         try {
             android.app.Application app = AndroidAppHelper.currentApplication();
             if (app != null) {
@@ -980,14 +1776,15 @@ public final class LiveFix implements IXposedHookLoadPackage {
                             Config.KEY_AUTO_AUTH, Config.DEFAULT_ENABLED);
                     autoExit = values.getBoolean(
                             Config.KEY_AUTO_EXIT, Config.DEFAULT_ENABLED);
+                    chineseMode = values.getString(Config.KEY_CHINESE_MODE, "off");
                 }
             }
         } catch (Throwable ignored) {
-            // Provider unavailable: keep the defaults (all enabled).
         }
         cfgDefaultLive = defaultLive;
         cfgAutoAuth = autoAuth;
         cfgAutoExit = autoExit;
+        cfgChineseMode = chineseMode;
     }
 
     private static boolean defaultLiveEnabled() {

@@ -1,14 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="moe.debug.geminilive"
-    android:versionCode="6"
-    android:versionName="1.4.1">
+    android:versionCode="14"
+    android:versionName="1.6">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
+    <queries>
+        <package android:name="com.google.android.googlequicksearchbox" />
+    </queries>
 
     <application
         android:label="Gemini Live Tweaks"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar"
+        android:icon="@drawable/app_icon"
+        android:theme="@style/AppTheme"
         android:hasCode="true">
         <activity
             android:name=".SettingsActivity"
