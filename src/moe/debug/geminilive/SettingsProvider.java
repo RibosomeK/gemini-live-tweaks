@@ -16,6 +16,17 @@ public final class SettingsProvider extends ContentProvider {
 
     @Override
     public Bundle call(String method, String arg, Bundle extras) {
+        if ("heartbeat".equals(method) && getContext() != null) {
+            try {
+                int googleUid = getContext().getPackageManager().getPackageUid(
+                        "com.google.android.googlequicksearchbox", 0);
+                if (android.os.Binder.getCallingUid() == googleUid) {
+                    getContext().getSharedPreferences(Config.PREFS, 0).edit()
+                            .putLong("google_hook_seen", android.os.SystemClock.elapsedRealtime()).apply();
+                }
+            } catch (Exception ignored) { }
+            return Bundle.EMPTY;
+        }
         if (!"get".equals(method) || getContext() == null) {
             return null;
         }
@@ -28,6 +39,7 @@ public final class SettingsProvider extends ContentProvider {
                 prefs.getBoolean(Config.KEY_AUTO_AUTH, Config.DEFAULT_ENABLED));
         result.putBoolean(Config.KEY_AUTO_EXIT,
                 prefs.getBoolean(Config.KEY_AUTO_EXIT, Config.DEFAULT_ENABLED));
+        result.putString(Config.KEY_CHINESE_MODE, prefs.getString(Config.KEY_CHINESE_MODE, "off"));
         return result;
     }
 
